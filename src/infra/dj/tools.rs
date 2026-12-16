@@ -389,7 +389,39 @@ pub const TOOLS: &[ToolSpec] = &[
       })
     },
   },
+  ToolSpec {
+    name: "get_listening_timeline",
+    title: "Listening timeline",
+    description: "When the user listened: plays and minutes per day (local time), and the most recent plays with their local date and time. Use it to tell a phase from a quiet stretch: a top list built from few plays is a player left on, not a loop. MCP only; the built-in DJ never sees timestamps.",
+    read_only: true,
+    needs_network: false,
+    dj: false,
+    destructive: false,
+    schema: || {
+      json!({
+        "type": "object",
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": ["7d", "30d", "month", "year", "all"],
+            "description": "Window to cover. Defaults to 30d."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": TIMELINE_MAX_PLAYS,
+            "description": "How many recent plays to list, newest first. Defaults to 50."
+          }
+        },
+        "additionalProperties": false
+      })
+    },
+  },
 ];
+
+/// Most recent plays `get_listening_timeline` lists, and its default.
+const TIMELINE_MAX_PLAYS: usize = 200;
+const TIMELINE_DEFAULT_PLAYS: usize = 50;
 
 /// The tools the in-app DJ may call.
 #[cfg(any(test, feature = "ai-dj"))]
@@ -415,6 +447,10 @@ pub fn spec(name: &str) -> Option<&'static ToolSpec> {
 pub enum DjToolCall {
   GetListeningHistory {
     period: crate::infra::history::RecapPeriod,
+  },
+  GetListeningTimeline {
+    period: crate::infra::history::RecapPeriod,
+    limit: usize,
   },
   GetNowPlaying,
   GetQueue,
@@ -633,6 +669,26 @@ pub fn parse_call(name: &str, args: &Value) -> Result<DjToolCall, ToolCallError>
         Some(_) => return Err(invalid("period must be a string")),
       };
       Ok(DjToolCall::GetListeningHistory { period })
+    }
+    "get_listening_timeline" => {
+      let period = match get("period") {
+        None | Some(Value::Null) => RecapPeriod::ThirtyDays,
+        Some(Value::String(value)) => period_from_str(value)
+          .ok_or_else(|| invalid("period must be one of 7d, 30d, month, year, all"))?,
+        Some(_) => return Err(invalid("period must be a string")),
+      };
+      let limit = match get("limit") {
+        None | Some(Value::Null) => TIMELINE_DEFAULT_PLAYS,
+        Some(value) => value
+          .as_u64()
+          .filter(|n| (1..=TIMELINE_MAX_PLAYS as u64).contains(n))
+          .ok_or_else(|| {
+            invalid(&format!(
+              "limit must be an integer between 1 and {TIMELINE_MAX_PLAYS}"
+            ))
+          })? as usize,
+      };
+      Ok(DjToolCall::GetListeningTimeline { period, limit })
     }
     "get_now_playing" => Ok(DjToolCall::GetNowPlaying),
     "get_queue" => Ok(DjToolCall::GetQueue),
@@ -876,6 +932,7 @@ impl DjToolCall {
       | Self::LikeTracks { .. }
       | Self::AddToPlaylist { .. } => true,
       Self::GetListeningHistory { .. }
+      | Self::GetListeningTimeline { .. }
       | Self::GetNowPlaying
       | Self::GetQueue
       | Self::GetLyrics
@@ -891,6 +948,7 @@ impl DjToolCall {
   pub fn tool_name(&self) -> &'static str {
     match self {
       Self::GetListeningHistory { .. } => "get_listening_history",
+      Self::GetListeningTimeline { .. } => "get_listening_timeline",
       Self::GetNowPlaying => "get_now_playing",
       Self::GetQueue => "get_queue",
       Self::GetLyrics => "get_lyrics",
@@ -934,6 +992,9 @@ pub async fn execute_app_only(
 ) -> Option<ToolOutcome> {
   match call {
     DjToolCall::GetListeningHistory { period } => Some(history_outcome(app, *period).await),
+    DjToolCall::GetListeningTimeline { period, limit } => {
+      Some(timeline_outcome(*period, *limit).await)
+    }
     DjToolCall::GetNowPlaying => Some(now_playing_outcome(app).await),
     DjToolCall::GetQueue => Some(queue_outcome(app).await),
     DjToolCall::GetLyrics => Some(lyrics_outcome(app).await),
@@ -1186,6 +1247,121 @@ async fn history_outcome(
   history_result(&summary, period)
 }
 
+/// When the user listened, for an MCP agent only.
+///
+/// Unlike the taste brief this carries local timestamps, which is why the tool
+/// is `dj: false`: the built-in DJ (possibly a cloud model) never gets it.
+async fn timeline_outcome(period: crate::infra::history::RecapPeriod, limit: usize) -> ToolOutcome {
+  let loaded = tokio::task::spawn_blocking(crate::infra::history::load_listens).await;
+  let listens = match loaded {
+    Ok(Ok(listens)) => listens,
+    Ok(Err(e)) => {
+      return ToolOutcome::error_localized(|strings| {
+        strings.status.tools.history_failed(&e.to_string())
+      })
+    }
+    Err(e) => {
+      return ToolOutcome::error_localized(|strings| {
+        strings.status.tools.history_task_failed(&e.to_string())
+      })
+    }
+  };
+  let filtered = crate::infra::history::filter_listens_for_period(&listens, period);
+  timeline_result(&build_timeline(&filtered, &chrono::Local, limit), period)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Timeline {
+  total_plays: usize,
+  total_minutes: u64,
+  /// Oldest day first: `(YYYY-MM-DD, plays, minutes)`; days with no plays are left out.
+  days: Vec<(String, usize, u64)>,
+  /// Newest first: `(YYYY-MM-DD HH:MM, "Title — Artist")`.
+  plays: Vec<(String, String)>,
+}
+
+fn build_timeline<Tz: chrono::TimeZone>(
+  records: &[crate::infra::history::ListenRecord],
+  tz: &Tz,
+  limit: usize,
+) -> Timeline
+where
+  Tz::Offset: std::fmt::Display,
+{
+  let mut days: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
+  let mut total_ms = 0u64;
+  for record in records {
+    let day = record
+      .started_at
+      .with_timezone(tz)
+      .format("%Y-%m-%d")
+      .to_string();
+    let entry = days.entry(day).or_default();
+    entry.0 += 1;
+    entry.1 += record.listened_ms;
+    total_ms += record.listened_ms;
+  }
+  let plays = records
+    .iter()
+    .rev()
+    .take(limit)
+    .map(|record| {
+      (
+        record
+          .started_at
+          .with_timezone(tz)
+          .format("%Y-%m-%d %H:%M")
+          .to_string(),
+        brief::truncate(
+          &format!("{} — {}", record.title, record.artists.join(", "))
+            .replace(|ch: char| ch.is_control(), " "),
+          200,
+        ),
+      )
+    })
+    .collect();
+  Timeline {
+    total_plays: records.len(),
+    total_minutes: total_ms / 60_000,
+    days: days
+      .into_iter()
+      .map(|(day, (count, ms))| (day, count, ms / 60_000))
+      .collect(),
+    plays,
+  }
+}
+
+fn timeline_result(timeline: &Timeline, period: crate::infra::history::RecapPeriod) -> ToolOutcome {
+  let structured = json!({
+    "period": brief::period_label(period),
+    "total_plays": timeline.total_plays,
+    "total_minutes": timeline.total_minutes,
+    "active_days": timeline.days.len(),
+    "days": timeline.days.iter().map(|(day, plays, minutes)| json!({
+      "date": day, "plays": plays, "minutes": minutes,
+    })).collect::<Vec<_>>(),
+    "recent_plays": timeline.plays.iter().map(|(when, track)| json!({
+      "at": when, "track": track,
+    })).collect::<Vec<_>>(),
+  });
+  let mut text = format!(
+    "{} plays, {} minutes, on {} days ({}).\n\nPer day:\n",
+    timeline.total_plays,
+    timeline.total_minutes,
+    timeline.days.len(),
+    brief::period_label(period)
+  );
+  for (day, plays, minutes) in &timeline.days {
+    text.push_str(&format!("- {day}: {plays} plays, {minutes} min\n"));
+  }
+  text.push_str("\nRecent plays, newest first:\n");
+  for (when, track) in &timeline.plays {
+    text.push_str(&format!("- {when} {track}\n"));
+  }
+  let block = brief::fence("listening timeline", &text);
+  ToolOutcome::data_localized(move |_| block.clone(), structured)
+}
+
 /// The listening-history reply, sparse or not.
 ///
 /// A brief with fewer than five qualifying plays still leads with the
@@ -1417,7 +1593,7 @@ mod tests {
     assert_eq!(names.len(), unique.len(), "duplicate tool name");
     // Order is part of the contract: MCP clients cache tools/list.
     assert_eq!(names[0], "get_listening_history");
-    assert_eq!(names.last(), Some(&"follow_artist"));
+    assert_eq!(names.last(), Some(&"get_listening_timeline"));
   }
 
   #[test]
@@ -1866,6 +2042,39 @@ mod tests {
   const ALBUM: &str = "6dVIqQ8qmQ5GBnJ9shOYGE";
   const ARTIST: &str = "4tZwfgrHOc3mvqYlEYSvVi";
   const PLAYLIST: &str = "37i9dQZF1DXcBWIGoYBM5M";
+
+  #[test]
+  fn the_timeline_groups_by_local_day_and_lists_newest_first() {
+    use chrono::TimeZone;
+    let tz = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+    let at = |h: u32, d: u32| {
+      let mut r = brief::tests::record("Song", "Band", None, 200_000);
+      r.started_at = chrono::Utc.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap();
+      r.title = format!("Song {d}-{h}");
+      r
+    };
+    // 01:00 UTC on the 16th is still the 15th in São Paulo.
+    let records = vec![at(12, 15), at(1, 16), at(13, 16)];
+    let timeline = build_timeline(&records, &tz, 2);
+    assert_eq!(timeline.total_plays, 3);
+    assert_eq!(
+      timeline.days,
+      vec![
+        ("2026-12-15".to_string(), 2, 6),
+        ("2026-12-16".to_string(), 1, 3)
+      ]
+    );
+    assert_eq!(timeline.plays.len(), 2);
+    assert_eq!(timeline.plays[0].0, "2026-12-16 10:00");
+    assert!(timeline.plays[0].1.starts_with("Song 16-13"));
+    assert_eq!(
+      parse_dj_call("get_listening_timeline", &json!({})),
+      Err(ToolCallError::UnknownTool(
+        "get_listening_timeline".to_string()
+      ))
+    );
+    assert!(parse_call("get_listening_timeline", &json!({"limit": 0})).is_err());
+  }
 
   #[test]
   fn the_library_and_device_tools_are_hidden_from_the_dj() {

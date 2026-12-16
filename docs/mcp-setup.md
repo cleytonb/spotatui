@@ -185,7 +185,7 @@ spotatui from ChatGPT, on the web, the desktop or a phone, see
 ### Step 6 — Confirm the tools are visible
 
 Reload or restart your client so it picks up the new server, then list your tools.
-You should see eighteen, all prefixed with the server name (`mcp__spotatui__…` in
+You should see twenty, all prefixed with the server name (`mcp__spotatui__…` in
 Claude Code, or `mcp__plugin_spotatui_spotatui__…` if you installed the plugin —
 a plugin's tools carry its name too):
 
@@ -210,8 +210,10 @@ a plugin's tools carry its name too):
 | `remove_from_playlist` | Remove one track from a playlist you own (destructive: the client asks you first) |
 | `like_tracks` | Add tracks to Liked Songs, or remove them |
 | `follow_artist` | Follow or unfollow an artist |
+| `get_listening_timeline` | When you listened: plays and minutes per day, recent plays with local date and time |
 
-The last ten are Spotify-only and the in-app DJ never calls them. A write takes at
+`list_playlists` through `follow_artist` are Spotify-only. The in-app DJ never calls them, nor
+`get_listening_timeline`: timestamps stay out of the DJ's prompt. A write takes at
 most 20 tracks per call.
 
 Then confirm it end-to-end by calling `get_now_playing`. A successful call proves
